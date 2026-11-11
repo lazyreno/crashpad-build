@@ -164,6 +164,17 @@ class CrashpadSdkContractTest(unittest.TestCase):
         self.assertIn('CRASHPAD_RUN_UPSTREAM_TESTS:-false', macos_builder)
         self.assertIn("CRASHPAD_RUN_UPSTREAM_TESTS -eq 'true'", windows_builder)
 
+    def test_release_validates_archives_before_publishing(self):
+        workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+        publish_release = workflow.split("  publish-release:", 1)[1]
+        validator = "python3 scripts/validate-release-assets.py --assets release"
+
+        self.assertIn(validator, publish_release)
+        self.assertLess(
+            publish_release.index(validator),
+            publish_release.index("uses: softprops/action-gh-release@v2"),
+        )
+
     def test_release_test_environment_uses_native_runners_and_known_workarounds(self):
         matrix = json.loads((ROOT / "config/platform-matrix.json").read_text(encoding="utf-8"))
         workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")

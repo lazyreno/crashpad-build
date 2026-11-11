@@ -168,6 +168,8 @@ jobs:
             --output release/artifact-index.json \
             --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.release.outputs.tag }}" \
             --release-tag "${{ steps.release.outputs.tag }}"
+      - name: Validate release ZIPs
+        run: python3 scripts/validate-release-assets.py --assets release
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release.outputs.tag }}
