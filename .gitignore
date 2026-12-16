@@ -70,3 +70,6 @@ Testing/
 
 # Local planning and design notes
 docs/
+
+# Local AI regression tests
+/tests/

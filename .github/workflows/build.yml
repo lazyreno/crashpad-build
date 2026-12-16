@@ -17,7 +17,6 @@ on:
       - '.github/workflows/build.yml'
       - 'config/**'
       - 'scripts/**'
-      - 'tests/**'
 permissions:
   contents: read
 jobs:
