@@ -17,18 +17,43 @@ on:
       - '.github/workflows/build.yml'
       - 'config/**'
       - 'scripts/**'
+concurrency:
+  # Serialize main and release tags by commit without blocking on unrelated PRs.
+  group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) && github.sha || github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 jobs:
   prepare-matrix:
+    if: github.event.deleted != true
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      source: ${{ steps.select.outputs.source || steps.main.outputs.source }}
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
       - id: matrix
         run: python3 scripts/generate-github-matrix.py --github-output "$GITHUB_OUTPUT"
+      - name: Check whether this commit was already built and released
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_source.py main
+      - name: Select verified SDK for this tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_source.py select
+
   build-sdk:
+    if: needs.prepare-matrix.outputs.source == ''
     needs: prepare-matrix
     strategy:
       fail-fast: false
@@ -88,7 +113,7 @@ jobs:
           SDK_CONFIGURATION: ${{ matrix.configuration }}
           SDK_MINIMUM_SYSTEM_VERSION: ${{ matrix.minimumSystemVersion }}
           CRASHPAD_SRC: ${{ runner.temp }}/crashpad
-          CRASHPAD_RUN_UPSTREAM_TESTS: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          CRASHPAD_RUN_UPSTREAM_TESTS: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
         run: |
           export PATH="$RUNNER_TEMP/buildtools/mac:$RUNNER_TEMP/depot_tools/.cipd_bin:$RUNNER_TEMP/depot_tools:$PATH"
           command -v gn
@@ -101,7 +126,7 @@ jobs:
           SDK_ARCH: ${{ matrix.arch }}
           SDK_CONFIGURATION: ${{ matrix.configuration }}
           CRASHPAD_SRC: ${{ runner.temp }}/crashpad
-          CRASHPAD_RUN_UPSTREAM_TESTS: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          CRASHPAD_RUN_UPSTREAM_TESTS: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
         run: |
           $env:Path = "$env:RUNNER_TEMP\buildtools\win;$env:RUNNER_TEMP\depot_tools\.cipd_bin;$env:RUNNER_TEMP\depot_tools;$env:Path"
           Get-Command gn -ErrorAction Stop
@@ -129,17 +154,62 @@ jobs:
         with:
           name: crashpad-sdk-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.configuration }}
           path: ${{ runner.temp }}/sdk
-  publish-release:
+          if-no-files-found: error
+          retention-days: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && 30 || 0 }}
+
+  attest-sdk:
     needs: build-sdk
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - name: Record validated SDK artifact IDs and SHA-256 digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_source.py record
+      - uses: actions/attest@v4
         with:
+          subject-path: sdk-artifacts.json
+          create-storage-record: false
+
+  publish-release:
+    needs: [prepare-matrix, attest-sdk]
+    if: >-
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.prepare-matrix.result == 'success' &&
+      ((needs.prepare-matrix.outputs.source != '' && needs.attest-sdk.result == 'skipped') ||
+       (needs.prepare-matrix.outputs.source == '' && needs.attest-sdk.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      attestations: read
+      contents: write
+    env:
+      SOURCE_RUN: ${{ needs.prepare-matrix.outputs.source || github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify SDK provenance
+        id: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_source.py verify
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN }}
+          artifact-ids: ${{ steps.verified.outputs.ids }}
+          digest-mismatch: error
           path: dist
+      - name: Check downloaded SDK set
+        run: python3 scripts/release_source.py downloaded
       - id: release
         shell: bash
         env:
@@ -158,6 +228,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release
+          chmod +x dist/crashpad-sdk-macos-*/bin/crashpad_handler
           for d in dist/*; do name=$(basename "$d"); (cd dist && zip -qr "../release/${name}.zip" "$name"); sha256sum "release/${name}.zip" > "release/${name}.zip.sha256"; done
       - name: Generate artifact index
         shell: bash
@@ -169,10 +240,10 @@ jobs:
             --release-tag "${{ steps.release.outputs.tag }}"
       - name: Validate release ZIPs
         run: python3 scripts/validate-release-assets.py --assets release
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.release.outputs.tag }}
-          files: |
-            release/*.zip
-            release/*.zip.sha256
-            release/artifact-index.json
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 scripts/release_source.py guard
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "$GITHUB_REF_NAME"

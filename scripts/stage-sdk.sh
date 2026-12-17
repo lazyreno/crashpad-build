@@ -70,12 +70,24 @@ fi
   echo "Crashpad database library is missing under $build_dir" >&2
   exit 1
 }
+library_list="$build_dir/sdk-libraries.txt"
+if [[ -f "$library_list" ]]; then
+  [[ -s "$library_list" ]] || { echo "Missing SDK library list: $library_list" >&2; exit 1; }
+fi
 while IFS= read -r -d '' library; do
   relative_library="${library#"$build_dir"/}"
+  if [[ -f "$library_list" ]] && ! grep -Fxq "$relative_library" "$library_list"; then
+    continue
+  fi
   destination="$SDK_STAGE/lib/$relative_library"
   mkdir -p "$(dirname "$destination")"
   cp "$library" "$destination"
 done < <(find "$build_dir" -type f \( -name '*.a' -o -name '*.lib' \) -print0)
+if [[ -f "$library_list" ]]; then
+  while IFS= read -r expected; do
+    [[ -f "$SDK_STAGE/lib/$expected" ]] || { echo "Missing staged library: $expected" >&2; exit 1; }
+  done < "$library_list"
+fi
 if [[ "$SDK_OS" == "windows" ]]; then
   handler_name="crashpad_handler.exe"
 else

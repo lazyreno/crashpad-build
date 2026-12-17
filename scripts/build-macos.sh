@@ -19,6 +19,7 @@ if command -v gn >/dev/null 2>&1 && command -v autoninja >/dev/null 2>&1; then
   find "$out" -type f -name '*.ninja' -exec sed -i '' 's/-std=c++23/-std=c++2b/g' {} +
   autoninja -C "$out" crashpad_handler client client:common
   if [[ "${CRASHPAD_RUN_UPSTREAM_TESTS:-false}" == "true" ]]; then
+    (cd "$out" && find . -type f -name '*.a' | sed 's|^\./||' | LC_ALL=C sort > sdk-libraries.txt)
     test_targets=(
       crashpad_client_test
       crashpad_handler_test

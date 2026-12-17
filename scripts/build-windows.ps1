@@ -45,8 +45,15 @@ if ($cpu -eq 'arm64') {
 }
 $gnArgs = 'target_os="win" target_cpu="' + $cpu + '" is_debug=' + $isDebug + ' ' + $compilerMode + ' extra_cflags="' + $runtimeLibrary + '"'
 & gn gen $out --args=$gnArgs
+if ($LASTEXITCODE -ne 0) { throw 'Crashpad GN generation failed' }
 & autoninja -C $out crashpad_handler client client:common
+if ($LASTEXITCODE -ne 0) { throw 'Crashpad SDK build failed' }
 if ($env:CRASHPAD_RUN_UPSTREAM_TESTS -eq 'true') {
+    # Use the same relative paths and LF endings as the macOS staging list.
+    $libraries = Get-ChildItem -LiteralPath $out -Recurse -File -Filter '*.lib' |
+        ForEach-Object { [IO.Path]::GetRelativePath($out, $_.FullName).Replace('\', '/') }
+    if (!$libraries) { throw 'No production libraries found before upstream tests' }
+    [IO.File]::WriteAllText((Join-Path $out 'sdk-libraries.txt'), ($libraries -join "`n") + "`n")
     $testTargets = @(
         'crashpad_client_test',
         'crashpad_handler_test',
