@@ -72,23 +72,19 @@ fi
   exit 1
 }
 library_list="$build_dir/sdk-libraries.txt"
-if [[ "$SDK_VARIANT" == macos-sandbox || -f "$library_list" ]]; then
-  [[ -s "$library_list" ]] || { echo "Missing SDK library list: $library_list" >&2; exit 1; }
-fi
+[[ -s "$library_list" ]] || { echo "Missing SDK library list: $library_list" >&2; exit 1; }
 while IFS= read -r -d '' library; do
   relative_library="${library#"$build_dir"/}"
-  if [[ -f "$library_list" ]] && ! grep -Fxq "$relative_library" "$library_list"; then
+  if ! grep -Fxq "$relative_library" "$library_list"; then
     continue
   fi
   destination="$SDK_STAGE/lib/$relative_library"
   mkdir -p "$(dirname "$destination")"
   cp "$library" "$destination"
 done < <(find "$build_dir" -type f \( -name '*.a' -o -name '*.lib' \) -print0)
-if [[ -f "$library_list" ]]; then
-  while IFS= read -r expected; do
-    [[ -f "$SDK_STAGE/lib/$expected" ]] || { echo "Missing staged library: $expected" >&2; exit 1; }
-  done < "$library_list"
-fi
+while IFS= read -r expected; do
+  [[ -f "$SDK_STAGE/lib/$expected" ]] || { echo "Missing staged library: $expected" >&2; exit 1; }
+done < "$library_list"
 if [[ "$SDK_OS" == "windows" ]]; then
   handler_name="crashpad_handler.exe"
 else
@@ -98,24 +94,6 @@ handler="$build_dir/$handler_name"
 [[ -f "$handler" ]] || { echo "Crashpad handler is missing: $handler" >&2; exit 1; }
 cp "$handler" "$SDK_STAGE/bin/$handler_name"
 
-cat > "$SDK_STAGE/manifest.json" <<JSON
-{"schemaVersion":3,"variant":"$SDK_VARIANT","sdkVersion":"$SDK_VERSION","os":"$SDK_OS","arch":"$SDK_ARCH","configuration":"$SDK_CONFIGURATION","minimumSystemVersion":"$SDK_MINIMUM_SYSTEM_VERSION","crashpadRevision":"$CRASHPAD_REVISION","licenseMode":"bsd-compatible"}
-JSON
-if [[ "$SDK_VARIANT" == macos-sandbox ]]; then
-  python3 - "$ROOT/scripts" "$SDK_STAGE" <<'PYTHON'
-import json, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from sdk_variant import sandbox_hashes
-root = Path(sys.argv[2])
-manifest = root / "manifest.json"
-data = json.loads(manifest.read_text())
-data["files"] = sandbox_hashes(
-    (p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()),
-    lambda name: (root / name).read_bytes())
-manifest.write_text(json.dumps(data, indent=2) + "\n")
-PYTHON
-fi
 cat > "$SDK_STAGE/cmake/CrashpadConfig.cmake" <<'CMAKE'
 get_filename_component(PACKAGE_PREFIX_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 include("${CMAKE_CURRENT_LIST_DIR}/CrashpadTargets.cmake")
@@ -154,3 +132,24 @@ if(NOT TARGET Crashpad::Client)
     INTERFACE_LINK_LIBRARIES "${_crashpad_libs};${_crashpad_system_libs}")
 endif()
 CMAKE
+
+cat > "$SDK_STAGE/manifest.json" <<JSON
+{"schemaVersion":4,"variant":"$SDK_VARIANT","sdkVersion":"$SDK_VERSION","os":"$SDK_OS","arch":"$SDK_ARCH","configuration":"$SDK_CONFIGURATION","minimumSystemVersion":"$SDK_MINIMUM_SYSTEM_VERSION","crashpadRevision":"$CRASHPAD_REVISION","licenseMode":"bsd-compatible"}
+JSON
+python3 - "$ROOT/scripts" "$SDK_STAGE" <<'PYTHON'
+import json, shutil, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from sdk_variant import staged_hashes
+root = Path(sys.argv[2])
+# The artifact transport omits hidden files, including dependency VCS metadata.
+for path in sorted((root / 'include').rglob('.*'), reverse=True):
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+manifest = root / "manifest.json"
+data = json.loads(manifest.read_text())
+data["files"] = staged_hashes(root)
+manifest.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+PYTHON

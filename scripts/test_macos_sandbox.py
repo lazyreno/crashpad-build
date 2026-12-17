@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from sdk_variant import sandbox_hashes
+from sdk_variant import sdk_hashes
 
 
 class PublicSdkTest(unittest.TestCase):
@@ -14,7 +14,7 @@ class PublicSdkTest(unittest.TestCase):
                            ("lib/obj/client/libclient.a", b"__debug_info\0__DWARF\0"),
                            ("bin/crashpad_handler", b"__DWARF\0")):
             with self.subTest(path=path), self.assertRaises(ValueError):
-                sandbox_hashes([path], lambda _: data)
+                sdk_hashes([path], lambda _: data)
 
 
 @unittest.skipUnless(os.getenv("SANDBOX_HANDLER"), "requires built sandbox handler")

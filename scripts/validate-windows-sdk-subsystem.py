@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -31,7 +32,15 @@ parser.add_argument("--minimum-system-version", required=True)
 args = parser.parse_args()
 
 handler = args.sdk_root / "bin/crashpad_handler.exe"
-headers = run(str(find_dumpbin()), "/headers", str(handler))
+dumpbin = str(find_dumpbin())
+headers = run(dumpbin, "/headers", str(handler))
+arch = json.loads((args.sdk_root / "manifest.json").read_bytes())["arch"]
+expected_machine = {"arm64": "AA64", "x64": "8664"}[arch]
+for binary in [handler, *(args.sdk_root / "lib").rglob("*.lib")]:
+    output = headers if binary == handler else run(dumpbin, "/headers", str(binary))
+    machines = re.findall(r"^\s*([0-9A-Fa-f]+) machine \(", output, re.MULTILINE)
+    if {value.upper() for value in machines} != {expected_machine}:
+        raise SystemExit(f"Unexpected machine type in {binary} (expected {arch})")
 match = re.search(r"^\s*(\d+)\.(\d+)\s+subsystem version$", headers, re.IGNORECASE | re.MULTILINE)
 if not match:
     raise SystemExit(f"Crashpad handler PE subsystem version is missing: {handler}")

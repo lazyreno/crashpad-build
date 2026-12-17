@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -13,6 +14,11 @@ args = parser.parse_args()
 handler = args.sdk_root / "bin/crashpad_handler"
 if not handler.is_file():
     raise SystemExit(f"Crashpad handler is missing: {handler}")
+arch = json.loads((args.sdk_root / "manifest.json").read_bytes())["arch"]
+for binary in [handler, *(args.sdk_root / "lib").rglob("*.a")]:
+    actual_arch = subprocess.check_output(["xcrun", "lipo", "-archs", str(binary)], text=True).strip()
+    if actual_arch != {"x64": "x86_64", "arm64": "arm64"}[arch]:
+        raise SystemExit(f"Unexpected architecture in {binary}: {actual_arch}")
 output = subprocess.run(
     ["xcrun", "vtool", "-show-build", str(handler)], check=True, capture_output=True, text=True
 ).stdout

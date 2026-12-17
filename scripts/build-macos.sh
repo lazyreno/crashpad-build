@@ -4,16 +4,14 @@ set -euo pipefail
 : "${CRASHPAD_SRC:?CRASHPAD_SRC is required}"
 : "${SDK_MINIMUM_SYSTEM_VERSION:?SDK_MINIMUM_SYSTEM_VERSION is required}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-patch_file="$ROOT/patches/crashpad-macos-11-iokit-default-port.patch"
-git -C "$CRASHPAD_SRC" apply --check "$patch_file"
-git -C "$CRASHPAD_SRC" apply "$patch_file"
+patches=(crashpad-report-database crashpad-macos-11-iokit-default-port crashpad-macos-page-bounded-cstring)
 if [[ "${SDK_VARIANT:-standard}" == macos-sandbox ]]; then
-  for sandbox_patch in "$ROOT/patches/crashpad-macos-sandbox.patch" \
-                       "$ROOT/patches/crashpad-macos-page-bounded-cstring.patch"; do
-    git -C "$CRASHPAD_SRC" apply --check "$sandbox_patch"
-    git -C "$CRASHPAD_SRC" apply "$sandbox_patch"
-  done
+  patches+=(crashpad-macos-sandbox)
 fi
+for patch in "${patches[@]}"; do
+  git -C "$CRASHPAD_SRC" apply --check "$ROOT/patches/$patch.patch"
+  git -C "$CRASHPAD_SRC" apply "$ROOT/patches/$patch.patch"
+done
 cd "$CRASHPAD_SRC"
 out="$CRASHPAD_SRC/out/Release-$SDK_ARCH"
 mkdir -p "$out"
@@ -28,9 +26,9 @@ if command -v gn >/dev/null 2>&1 && command -v autoninja >/dev/null 2>&1; then
   }
   generate_build "$out"
   autoninja -C "$out" crashpad_handler client client:common
+  # Snapshot production libraries before any test targets add archives.
+  (cd "$out" && find obj -type f -name '*.a' | LC_ALL=C sort > sdk-libraries.txt)
   if [[ "${SDK_VARIANT:-standard}" == macos-sandbox ]]; then
-    # Stage only production libraries even if the subsequent tests add archives.
-    (cd "$out" && find obj -type f -name '*.a' | LC_ALL=C sort > sdk-libraries.txt)
     # Keep debug objects out of the public static libraries.
     symbols="$CRASHPAD_SRC/out/Symbols-$SDK_ARCH"
     generate_build "$symbols" 'extra_cflags="-g"'
@@ -40,13 +38,13 @@ if command -v gn >/dev/null 2>&1 && command -v autoninja >/dev/null 2>&1; then
     xcrun strip -S -o "$out/crashpad_handler" "$symbols/crashpad_handler"
     bash "$ROOT/scripts/check-handler-symbols.sh" "$out/crashpad_handler" "$dsym" "$SDK_ARCH"
     SANDBOX_HANDLER="$out/crashpad_handler" python3 "$ROOT/scripts/test_macos_sandbox.py"
-    if [[ "${CRASHPAD_RUN_UPSTREAM_TESTS:-false}" != "true" ]]; then
-      autoninja -C "$out" crashpad_util_test
-      CRASHPAD_TEST_DATA_ROOT="$CRASHPAD_SRC" "$out/crashpad_util_test" \
-        --gtest_filter='ProcessMemoryMac.ReadCString*'
-    fi
-  elif [[ "${CRASHPAD_RUN_UPSTREAM_TESTS:-false}" == "true" ]]; then
-    (cd "$out" && find . -type f -name '*.a' | sed 's|^\./||' | LC_ALL=C sort > sdk-libraries.txt)
+  fi
+  if [[ "${CRASHPAD_RUN_UPSTREAM_TESTS:-false}" != "true" ]]; then
+    autoninja -C "$out" crashpad_util_test crashpad_client_test
+    CRASHPAD_TEST_DATA_ROOT="$CRASHPAD_SRC" "$out/crashpad_util_test" \
+      --gtest_filter='ProcessMemoryMac.ReadCString*'
+    CRASHPAD_TEST_DATA_ROOT="$CRASHPAD_SRC" "$out/crashpad_client_test" \
+      --gtest_filter='CrashReportDatabaseTest.ReadOnlyRecovery'
   fi
   if [[ "${CRASHPAD_RUN_UPSTREAM_TESTS:-false}" == "true" ]]; then
     test_targets=(

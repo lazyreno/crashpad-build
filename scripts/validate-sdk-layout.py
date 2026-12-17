@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import argparse
-from sdk_variant import sandbox_hashes
+from sdk_variant import staged_hashes
 import json
 import sys
 from pathlib import Path
@@ -30,17 +30,14 @@ source_lock = json.loads(
 )
 if manifest.get("variant") != args.variant:
     raise SystemExit("manifest variant mismatch")
-if args.variant == "macos-sandbox":
-    if args.os != "macos" or args.configuration != "release":
-        raise SystemExit("unsupported sandbox platform")
-    paths = [p.relative_to(args.root).as_posix() for p in args.root.rglob("*") if p.is_file()]
-    if any(p.is_symlink() for p in args.root.rglob("*")):
-        raise SystemExit("sandbox SDK contains a symbolic link")
-    files = sandbox_hashes(paths, lambda name: (args.root / name).read_bytes())
-    if not {"lib/obj/client/libclient.a", "lib/obj/client/libcommon.a"} <= files.keys() or files != manifest.get("files"):
-        raise SystemExit("sandbox SDK file digest mismatch")
-if manifest.get("schemaVersion") != 3:
-    raise SystemExit("manifest schemaVersion must be 3")
+if args.variant == "macos-sandbox" and (args.os != "macos" or args.configuration != "release"):
+    raise SystemExit("unsupported sandbox platform")
+if manifest.get("schemaVersion") != 4:
+    raise SystemExit("manifest schemaVersion must be 4")
+files = staged_hashes(args.root)
+libraries = ("client.lib", "common.lib") if args.os == "windows" else ("libclient.a", "libcommon.a")
+if any("lib/obj/client/" + lib not in files for lib in libraries) or files != manifest.get("files"):
+    raise SystemExit("SDK file digest mismatch")
 if manifest.get("os") != args.os or manifest.get("arch") != args.arch:
     raise SystemExit("manifest OS or architecture mismatch")
 if manifest.get("configuration") != args.configuration:

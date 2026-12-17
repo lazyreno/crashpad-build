@@ -39,6 +39,8 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
+      - name: Test SDK integrity for every target
+        run: python3 scripts/test_sdk_integrity.py
       - id: matrix
         run: python3 scripts/generate-github-matrix.py --github-output "$GITHUB_OUTPUT"
       - name: Check whether this commit was already built and released

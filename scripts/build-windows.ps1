@@ -34,6 +34,11 @@ $buildConfiguration, $isDebug, $runtimeLibrary = switch ($env:SDK_CONFIGURATION)
 }
 $out = Join-Path $env:CRASHPAD_SRC ("out\" + $buildConfiguration + "-" + $env:SDK_ARCH)
 Set-Location $env:CRASHPAD_SRC
+$patch = Join-Path $PSScriptRoot '../patches/crashpad-report-database.patch'
+& git apply --check $patch
+if ($LASTEXITCODE -ne 0) { throw 'Crashpad database patch check failed' }
+& git apply $patch
+if ($LASTEXITCODE -ne 0) { throw 'Crashpad database patch failed' }
 New-Item -ItemType Directory -Force $out | Out-Null
 if (!(Get-Command gn -ErrorAction SilentlyContinue) -or !(Get-Command autoninja -ErrorAction SilentlyContinue)) { throw 'gn/autoninja unavailable; CI must provision depot_tools' }
 $cpu = $env:SDK_ARCH
@@ -48,12 +53,12 @@ $gnArgs = 'target_os="win" target_cpu="' + $cpu + '" is_debug=' + $isDebug + ' '
 if ($LASTEXITCODE -ne 0) { throw 'Crashpad GN generation failed' }
 & autoninja -C $out crashpad_handler client client:common
 if ($LASTEXITCODE -ne 0) { throw 'Crashpad SDK build failed' }
+# Use the same relative paths and LF endings as the macOS staging list.
+$libraries = Get-ChildItem -LiteralPath $out -Recurse -File -Filter '*.lib' |
+    ForEach-Object { [IO.Path]::GetRelativePath($out, $_.FullName).Replace('\', '/') }
+if (!$libraries) { throw 'No production libraries found before upstream tests' }
+[IO.File]::WriteAllText((Join-Path $out 'sdk-libraries.txt'), ($libraries -join "`n") + "`n")
 if ($env:CRASHPAD_RUN_UPSTREAM_TESTS -eq 'true') {
-    # Use the same relative paths and LF endings as the macOS staging list.
-    $libraries = Get-ChildItem -LiteralPath $out -Recurse -File -Filter '*.lib' |
-        ForEach-Object { [IO.Path]::GetRelativePath($out, $_.FullName).Replace('\', '/') }
-    if (!$libraries) { throw 'No production libraries found before upstream tests' }
-    [IO.File]::WriteAllText((Join-Path $out 'sdk-libraries.txt'), ($libraries -join "`n") + "`n")
     $testTargets = @(
         'crashpad_client_test',
         'crashpad_handler_test',

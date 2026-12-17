@@ -5,7 +5,7 @@ import argparse
 from pathlib import Path
 
 
-SYMBOL = b"InitializeWithoutCreating"
+SYMBOLS = ("InitializeWithoutCreating", "GetReportFileIDsForRecovery", "ReadReportAttachment")
 
 
 parser = argparse.ArgumentParser()
@@ -20,9 +20,9 @@ database_library = next((library for library in libraries if library.is_file()),
 if database_library is None:
     raise SystemExit(f"Crashpad database archive is missing under {args.sdk_root / 'lib'}")
 
-if SYMBOL not in database_library.read_bytes():
-    raise SystemExit(
-        f"{database_library}: missing CrashReportDatabase::InitializeWithoutCreating"
-    )
+contents = database_library.read_bytes()
+for symbol in SYMBOLS:
+    if symbol.encode() not in contents:
+        raise SystemExit(f"{database_library}: missing CrashReportDatabase::{symbol}")
 
 print(f"Crashpad database API valid: {database_library}")

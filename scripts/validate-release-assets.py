@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
-from sdk_variant import archive_name, sandbox_hashes
+import hashlib
+import stat
+from sdk_variant import archive_name, sdk_hashes
 import json
 import sys
 import zipfile
@@ -19,6 +21,11 @@ def main():
     )["platforms"]
     sdk = json.loads((ROOT / "config/sdk-version.json").read_text(encoding="utf-8"))
     source = json.loads((ROOT / "config/source-lock.json").read_text(encoding="utf-8"))
+    index = json.loads((args.assets / "artifact-index.json").read_bytes())
+    indexed = {item["file"]: item for item in index["artifacts"]}
+    if (index.get("schemaVersion") != 4 or len(indexed) != len(index["artifacts"]) or
+            set(indexed) != {archive_name(t) + ".zip" for t in matrix}):
+        raise SystemExit("artifact index does not match SDK matrix")
     errors = []
     for target in matrix:
         name = archive_name(target) + ".zip"
@@ -27,6 +34,9 @@ def main():
             with zipfile.ZipFile(archive) as package:
                 root = archive.stem
                 members = {info.filename: info for info in package.infolist() if not info.is_dir()}
+                if (len(members) != len([i for i in package.infolist() if not i.is_dir()])
+                        or any(stat.S_ISLNK(i.external_attr >> 16) for i in package.infolist())):
+                    raise ValueError("duplicate file or symbolic link")
                 roots = {PurePosixPath(member).parts[0] for member in members}
                 if roots != {root}:
                     errors.append(f"{name}: expected one SDK root directory named {root}")
@@ -58,9 +68,12 @@ def main():
 
                 manifest_path = f"{root}/manifest.json"
                 if manifest_path in members:
-                    manifest = json.loads(package.read(manifest_path))
+                    raw = package.read(manifest_path)
+                    if hashlib.sha256(raw).hexdigest() != indexed[name].get("manifestSha256"):
+                        errors.append(f"{name}: manifest digest mismatch")
+                    manifest = json.loads(raw)
                     expected_manifest = {
-                        "schemaVersion": 3,
+                        "schemaVersion": 4,
                         "variant": target["variant"],
                         "sdkVersion": sdk["sdkVersion"],
                         "os": target["os"],
@@ -70,10 +83,9 @@ def main():
                         "crashpadRevision": source["crashpadRevision"],
                         "licenseMode": sdk["licenseMode"],
                     }
-                    if target["variant"] == "macos-sandbox":
-                        expected_manifest["files"] = sandbox_hashes(
-                            (member[len(root)+1:] for member in members),
-                            lambda path: package.read(f"{root}/{path}"))
+                    expected_manifest["files"] = sdk_hashes(
+                        (member[len(root)+1:] for member in members),
+                        lambda path: package.read(f"{root}/{path}"))
                     for key, value in expected_manifest.items():
                         if manifest.get(key) != value:
                             errors.append(f"{name}: manifest {key} mismatch")

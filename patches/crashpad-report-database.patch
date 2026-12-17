@@ -1,0 +1,262 @@
+diff --git a/client/crash_report_database_test.cc b/client/crash_report_database_test.cc
+--- a/client/crash_report_database_test.cc
++++ b/client/crash_report_database_test.cc
+@@ -753,6 +753,41 @@
+             CrashReportDatabase::kCannotRequestUpload);
+ }
+
++TEST_F(CrashReportDatabaseTest, ReadOnlyRecovery) {
++  using Db = CrashReportDatabase;
++  using Status = Db::AttachmentStatus;
++  std::unique_ptr<Db::NewReport> report;
++  ASSERT_EQ(db()->PrepareNewCrashReport(&report), Db::kNoError);
++  auto* writer = report->AddAttachment("context.json");
++  ASSERT_NE(writer, nullptr);
++  ASSERT_TRUE(writer->Write("{}", 2));
++  UUID id;
++  ASSERT_EQ(db()->FinishedWritingCrashReport(std::move(report), &id),
++            Db::kNoError);
++
++  std::vector<UUID> ids;
++  ASSERT_EQ(db()->GetReportFileIDsForRecovery(&ids), Db::kNoError);
++  ASSERT_EQ(ids.size(), 1u);
++  EXPECT_EQ(ids.front(), id);
++  std::string data;
++  EXPECT_EQ(db()->ReadReportAttachment(id, "context.json", 2, &data),
++            Status::kSuccess);
++  EXPECT_EQ(data, "{}");
++  EXPECT_EQ(db()->ReadReportAttachment(id, "context.json", 1, &data),
++            Status::kTooLarge);
++  EXPECT_TRUE(data.empty());
++  EXPECT_EQ(db()->ReadReportAttachment(id, "../file", 10, &data),
++            Status::kInvalidArgument);
++  EXPECT_EQ(db()->ReadReportAttachment(id, "absent", 10, &data),
++            Status::kNotFound);
++  Db::Report saved;
++  ASSERT_EQ(db()->LookUpCrashReport(id, &saved), Db::kNoError);
++  EXPECT_EQ(saved.upload_attempts, 0);
++  EXPECT_EQ(db()->DeleteReport(id), Db::kNoError);
++  EXPECT_EQ(db()->GetReportFileIDsForRecovery(&ids), Db::kNoError);
++  EXPECT_TRUE(ids.empty());
++}
++
+ TEST_F(CrashReportDatabaseTest, Attachments) {
+   std::unique_ptr<CrashReportDatabase::NewReport> new_report;
+   ASSERT_EQ(db()->PrepareNewCrashReport(&new_report),
+diff --git a/client/crash_report_database.h b/client/crash_report_database.h
+--- a/client/crash_report_database.h
++++ b/client/crash_report_database.h
+@@ -399,6 +399,27 @@
+       const UUID& uuid,
+       Metrics::CrashSkippedReason reason) = 0;
+
++  //! Returns physical report IDs, including files skipped by GetPendingReports.
++  //! Used only to disprove absence during recovery. Errors return no partial list.
++  OperationStatus GetReportFileIDsForRecovery(std::vector<UUID>* ids);
++
++  enum class AttachmentStatus {
++    kSuccess,
++    kNotFound,
++    kInvalidArgument,
++    kUnsafePath,
++    kTooLarge,
++    kIOError,
++    kBusy,
++  };
++
++  //! Reads a bounded attachment without recording an upload attempt.
++  //! On failure, data is empty. Only kNotFound proves an attachment is absent.
++  AttachmentStatus ReadReportAttachment(const UUID& uuid,
++                                        const std::string& name,
++                                        size_t maximum_size,
++                                        std::string* data);
++
+   //! \brief Deletes a crash report file and its associated metadata.
+   //!
+   //! \param[in] uuid The UUID of the report to delete.
+diff --git a/client/crash_report_database.cc b/client/crash_report_database.cc
+--- a/client/crash_report_database.cc
++++ b/client/crash_report_database.cc
+@@ -22,6 +22,12 @@
+ #include "util/file/directory_reader.h"
+ #include "util/file/filesystem.h"
+
++#if BUILDFLAG(IS_POSIX)
++#include <errno.h>
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
+ namespace crashpad {
+
+ namespace {
+@@ -30,7 +36,7 @@
+
+ bool AttachmentNameIsOK(const std::string& name) {
+   for (const char c : name) {
+-    if (c != '_' && c != '-' && c != '.' && !isalnum(c))
++    if (c != '_' && c != '-' && c != '.' && !isalnum(static_cast<unsigned char>(c)))
+       return false;
+   }
+   return true;
+@@ -176,6 +182,160 @@
+   return RecordUploadAttempt(report, true, id);
+ }
+
++CrashReportDatabase::OperationStatus
++CrashReportDatabase::GetReportFileIDsForRecovery(std::vector<UUID>* ids) {
++  ids->clear();
++#if BUILDFLAG(IS_WIN)
++  // All states share this directory. Never infer absence from metadata alone.
++  const auto directory = DatabasePath().Append(L"reports");
++#else
++  const auto directory = DatabasePath().Append("pending");
++#endif
++  DirectoryReader reader;
++  if (!IsDirectory(directory, false) || !reader.Open(directory)) {
++    return kFileSystemError;
++  }
++  std::vector<UUID> found;
++  base::FilePath entry;
++  DirectoryReader::Result result;
++  while ((result = reader.NextFile(&entry)) == DirectoryReader::Result::kSuccess) {
++    if (entry.FinalExtension() != FILE_PATH_LITERAL(".dmp")) {
++      continue;
++    }
++    UUID id;
++    if (!id.InitializeFromString(entry.RemoveFinalExtension().value())) {
++      return kDatabaseError;
++    }
++    found.push_back(id);
++  }
++  if (result != DirectoryReader::Result::kNoMoreFiles) {
++    return kFileSystemError;
++  }
++  ids->swap(found);
++  return kNoError;
++}
++
++CrashReportDatabase::AttachmentStatus CrashReportDatabase::ReadReportAttachment(
++    const UUID& uuid,
++    const std::string& name,
++    size_t maximum_size,
++    std::string* data) {
++  using Status = AttachmentStatus;
++  if (!data) {
++    return Status::kInvalidArgument;
++  }
++  data->clear();
++  if (name.empty() || name == "." || name == ".." || !AttachmentNameIsOK(name)) {
++    return Status::kInvalidArgument;
++  }
++
++  ScopedFileHandle file;
++#if BUILDFLAG(IS_WIN)
++  const auto open_error = [](DWORD error) {
++    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
++      return Status::kNotFound;
++    }
++    if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) {
++      return Status::kBusy;
++    }
++    return Status::kIOError;
++  };
++  // Keep the directories open without FILE_SHARE_DELETE during the lookup.
++  ScopedFileHandle parents[2];
++  size_t index = 0;
++  for (const auto& path : {AttachmentsRootPath(), AttachmentsPath(uuid)}) {
++    auto& dir = parents[index++];
++    dir.reset(CreateFileW(path.value().c_str(),
++                          FILE_READ_ATTRIBUTES,
++                          FILE_SHARE_READ | FILE_SHARE_WRITE,
++                          nullptr,
++                          OPEN_EXISTING,
++                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++                          nullptr));
++    if (!dir.is_valid()) {
++      return open_error(GetLastError());
++    }
++    BY_HANDLE_FILE_INFORMATION info;
++    if (!GetFileInformationByHandle(dir.get(), &info)) {
++      return Status::kIOError;
++    }
++    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
++        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
++      return Status::kUnsafePath;
++    }
++  }
++  const auto path = AttachmentsPath(uuid).Append(base::UTF8ToWide(name));
++  file.reset(CreateFileW(path.value().c_str(),
++                         GENERIC_READ,
++                         FILE_SHARE_READ,
++                         nullptr,
++                         OPEN_EXISTING,
++                         FILE_FLAG_OPEN_REPARSE_POINT,
++                         nullptr));
++  if (!file.is_valid()) {
++    return open_error(GetLastError());
++  }
++  BY_HANDLE_FILE_INFORMATION info;
++  if (!GetFileInformationByHandle(file.get(), &info)) {
++    return Status::kIOError;
++  }
++  if (GetFileType(file.get()) != FILE_TYPE_DISK ||
++      (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT |
++                                FILE_ATTRIBUTE_DIRECTORY))) {
++    return Status::kUnsafePath;
++  }
++#else
++  const auto open_error = [](int error) {
++    if (error == ENOENT) {
++      return Status::kNotFound;
++    }
++    if (error == ELOOP || error == ENOTDIR) {
++      return Status::kUnsafePath;
++    }
++    return error == EBUSY ? Status::kBusy : Status::kIOError;
++  };
++  constexpr int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
++  ScopedFileHandle root(open(AttachmentsRootPath().value().c_str(),
++                             flags | O_DIRECTORY));
++  if (!root.is_valid()) {
++    return open_error(errno);
++  }
++  ScopedFileHandle dir(openat(root.get(), uuid.ToString().c_str(),
++                              flags | O_DIRECTORY));
++  if (!dir.is_valid()) {
++    return open_error(errno);
++  }
++  file.reset(openat(dir.get(), name.c_str(), flags | O_NONBLOCK));
++  if (!file.is_valid()) {
++    return open_error(errno);
++  }
++  struct stat info;
++  if (fstat(file.get(), &info) != 0) {
++    return Status::kIOError;
++  }
++  if (!S_ISREG(info.st_mode)) {
++    return Status::kUnsafePath;
++  }
++#endif
++
++  std::string bytes;
++  char chunk[4096];
++  for (;;) {
++    const auto n = ReadFile(file.get(), chunk, sizeof(chunk));
++    if (n < 0) {
++      return Status::kIOError;
++    }
++    if (n == 0) {
++      data->swap(bytes);
++      return Status::kSuccess;
++    }
++    if (static_cast<size_t>(n) > maximum_size - bytes.size()) {
++      return Status::kTooLarge;
++    }
++    bytes.append(chunk, static_cast<size_t>(n));
++  }
++}
++
+ base::FilePath CrashReportDatabase::AttachmentsPath(const UUID& uuid) {
+ #if BUILDFLAG(IS_WIN)
+   const std::wstring uuid_string = uuid.ToWString();

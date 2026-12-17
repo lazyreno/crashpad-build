@@ -3,6 +3,7 @@ import argparse
 from sdk_variant import archive_name
 import hashlib
 import json
+import zipfile
 from pathlib import Path
 
 
@@ -36,7 +37,10 @@ def main():
         expected = checksum.read_text().split()[0]
         if actual != expected:
             raise SystemExit(f'Checksum mismatch for {name}')
+        with zipfile.ZipFile(archive) as package:
+            manifest = package.read(archive.stem + "/manifest.json")
         artifacts.append({
+            'manifestSha256': hashlib.sha256(manifest).hexdigest(),
             'variant': platform['variant'], 'os': platform['os'], 'arch': platform['arch'], 'configuration': platform['configuration'],
             'minimumSystemVersion': platform['minimumSystemVersion'],
             'archiveExt': platform['archiveExt'], 'file': name,
@@ -44,7 +48,7 @@ def main():
             'size': archive.stat().st_size,
         })
     index = {
-        'schemaVersion': 3, 'name': 'crashpad-build',
+        'schemaVersion': 4, 'name': 'crashpad-build',
         'sdkVersion': sdk['sdkVersion'], 'releaseTag': args.release_tag,
         'licenseMode': sdk['licenseMode'], 'crashpadRevision': source_lock['crashpadRevision'],
         'artifacts': artifacts,

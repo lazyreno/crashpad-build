@@ -38,8 +38,10 @@ Get-FileHash .\crashpad-sdk-windows-x64-release.zip -Algorithm SHA256
 | `lib/` | 客户端静态库及相关链接库 |
 | `bin/` | `crashpad_handler`，Windows 为 `.exe` |
 | `cmake/` | CMake 包配置和 `Crashpad::Client` 目标 |
-| `manifest.json` | SDK 版本、源码修订和目标平台信息 |
+| `manifest.json` | SDK 版本、源码修订、目标平台及文件 SHA-256 |
 | `licenses/` | 随包许可证 |
+
+从 v20261217.2 起，发布索引和清单使用 schemaVersion 4。自动集成时请先锁定索引摘要，再依次核对 ZIP 的 `sha256`、清单的 `manifestSha256` 和清单 `files` 中的文件。先校验再加载 CMake 配置，复用解压缓存时也需检查清单及文件。
 
 ## 使用方法
 
@@ -59,5 +61,7 @@ cmake --build build --config Release
 ```
 
 应用打包时还需部署 `bin/crashpad_handler`（Windows 为 `crashpad_handler.exe`），并在 Crashpad 初始化时传入实际路径。CMake 目标负责链接客户端库，handler 的启动、数据库目录和上传配置由应用设置。
+
+恢复未完成的报告交接时，用 `GetReportFileIDsForRecovery` 确认原件是否仍存在。普通待上传列表可能跳过锁定的报告。读取附件用 `ReadReportAttachment` 并指定字节上限，不会计入上传尝试。只有 `kNotFound` 表示确认缺失，枚举或读取失败时应保留报告。
 
 Crashpad 上游许可文本随包保存在 `licenses/CRASHPAD-LICENSE`。
