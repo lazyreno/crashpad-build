@@ -55,6 +55,12 @@ class IntegrityTest(unittest.TestCase):
             path = src / component
             path.mkdir(parents=True)
             (path / 'example.h').write_bytes(b'header')
+        pack = src / 'third_party/mini_chromium/mini_chromium/.git/objects/pack'
+        pack.mkdir(parents=True)
+        index = pack / 'pack.idx'
+        index.write_bytes(b'private git metadata')
+        index.chmod(0o444)
+        pack.chmod(0o555)
         (src / 'LICENSE').write_text('BSD')
         (build / handler).write_bytes(b'handler')
         (build / handler).chmod(0o755)
@@ -65,6 +71,8 @@ class IntegrityTest(unittest.TestCase):
                    SDK_ARCH=t['arch'], SDK_CONFIGURATION=t['configuration'],
                    SDK_VARIANT=t['variant'], SDK_MINIMUM_SYSTEM_VERSION=t['minimumSystemVersion'])
         subprocess.run(['bash', 'scripts/stage-sdk.sh'], cwd=ROOT, env=env, check=True)
+        self.assertFalse((sdk / 'include/mini_chromium/.git').exists())
+        self.assertEqual(index.read_bytes(), b'private git metadata')
         manifest = json.loads((sdk / 'manifest.json').read_text())
         self.assertEqual(manifest['schemaVersion'], 4)
         check = [sys.executable, 'scripts/validate-sdk-layout.py', sdk, '--os', t['os'],

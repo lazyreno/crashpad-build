@@ -40,12 +40,8 @@ PY
 mkdir -p "$SDK_STAGE/bin" "$SDK_STAGE/cmake" "$SDK_STAGE/licenses" "$SDK_STAGE/include/crashpad" "$SDK_STAGE/lib"
 [[ -f "$CRASHPAD_SRC/LICENSE" ]] || { echo "Crashpad source LICENSE is missing" >&2; exit 1; }
 cp "$CRASHPAD_SRC/LICENSE" "$SDK_STAGE/licenses/CRASHPAD-LICENSE"
-for directory in client compat minidump snapshot util; do
-  cp -R "$CRASHPAD_SRC/$directory" "$SDK_STAGE/include/crashpad/"
-done
 mini_chromium_dir="$CRASHPAD_SRC/third_party/mini_chromium/mini_chromium"
 [[ -d "$mini_chromium_dir" ]] || { echo "Crashpad mini_chromium headers are missing: $mini_chromium_dir" >&2; exit 1; }
-cp -R "$mini_chromium_dir" "$SDK_STAGE/include/mini_chromium"
 case "$SDK_OS:$SDK_CONFIGURATION" in
   macos:release|windows:release) build_configuration="Release" ;;
   windows:debug) build_configuration="Debug" ;;
@@ -54,7 +50,6 @@ esac
 build_dir="$CRASHPAD_SRC/out/$build_configuration-$SDK_ARCH"
 generated_dir="$build_dir/gen"
 [[ -d "$generated_dir" ]] || { echo "Crashpad generated headers are missing: $generated_dir" >&2; exit 1; }
-cp -R "$generated_dir" "$SDK_STAGE/include/"
 if [[ "$SDK_OS" == "windows" ]]; then
   client_library="$build_dir/obj/client/client.lib"
   database_library="$build_dir/obj/client/common.lib"
@@ -136,18 +131,21 @@ CMAKE
 cat > "$SDK_STAGE/manifest.json" <<JSON
 {"schemaVersion":4,"variant":"$SDK_VARIANT","sdkVersion":"$SDK_VERSION","os":"$SDK_OS","arch":"$SDK_ARCH","configuration":"$SDK_CONFIGURATION","minimumSystemVersion":"$SDK_MINIMUM_SYSTEM_VERSION","crashpadRevision":"$CRASHPAD_REVISION","licenseMode":"bsd-compatible"}
 JSON
-python3 - "$ROOT/scripts" "$SDK_STAGE" <<'PYTHON'
+python3 - "$ROOT/scripts" "$SDK_STAGE" "$CRASHPAD_SRC" "$mini_chromium_dir" "$generated_dir" <<'PYTHON'
 import json, shutil, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from sdk_variant import staged_hashes
-root = Path(sys.argv[2])
-# The artifact transport omits hidden files, including dependency VCS metadata.
-for path in sorted((root / 'include').rglob('.*'), reverse=True):
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-    elif path.is_dir():
-        shutil.rmtree(path)
+root, source, mini_chromium, generated = map(Path, sys.argv[2:])
+# Never stage hidden metadata: Git pack files may be read-only on Windows.
+def copy_headers(src, dest):
+    shutil.copytree(src, root / "include" / dest, symlinks=True, ignore=shutil.ignore_patterns(".*"))
+
+
+for directory in ("client", "compat", "minidump", "snapshot", "util"):
+    copy_headers(source / directory, "crashpad/" + directory)
+copy_headers(mini_chromium, "mini_chromium")
+copy_headers(generated, "gen")
 manifest = root / "manifest.json"
 data = json.loads(manifest.read_text())
 data["files"] = staged_hashes(root)
