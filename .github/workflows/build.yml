@@ -93,7 +93,7 @@ jobs:
           crashpad_revision="$(python3 -c 'import json; print(json.load(open("config/source-lock.json"))["crashpadRevision"])')"
           crashpad_source="${{ runner.temp }}/crashpad"
           for attempt in 1 2 3; do
-            if git clone "$crashpad_repository" "$crashpad_source" && git -C "$crashpad_source" checkout "$crashpad_revision"; then
+            if git clone -c core.autocrlf=false "$crashpad_repository" "$crashpad_source" && git -C "$crashpad_source" checkout "$crashpad_revision"; then
               break
             fi
             rm -rf "$crashpad_source"
