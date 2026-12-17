@@ -1,35 +1,8 @@
 diff --git a/client/crashpad_client_mac.cc b/client/crashpad_client_mac.cc
-index 674edef1..0f084553 100644
+index 893e5c71..f1c91ce3 100644
 --- a/client/crashpad_client_mac.cc
 +++ b/client/crashpad_client_mac.cc
-@@ -284,6 +284,26 @@ class HandlerStarter final : public NotifyServer::DefaultInterface {
-                           const std::set<FileHandle>& preserve_file_handles) {
-     DCHECK(!restart || handler_restarter);
- 
-+    if (restart) {
-+      // The returned receive right still carries the previous server's
-+      // no-senders request. Cancel it before the next server registers one.
-+      mach_port_t previous = MACH_PORT_NULL;
-+      kern_return_t kr = mach_port_request_notification(mach_task_self(),
-+                                                       receive_right.get(),
-+                                                       MACH_NOTIFY_NO_SENDERS,
-+                                                       0,
-+                                                       MACH_PORT_NULL,
-+                                                       MACH_MSG_TYPE_MOVE_SEND_ONCE,
-+                                                       &previous);
-+      if (kr != KERN_SUCCESS) {
-+        MACH_LOG(ERROR, kr) << "cancel stale no-senders notification";
-+        return false;
-+      }
-+      if (MACH_PORT_VALID(previous)) {
-+        mach_port_deallocate(mach_task_self(), previous);
-+      }
-+    }
-+
-     if (handler_restarter) {
-       // The port-destroyed notification must be requested each time. It uses
-       // a send-once right, so once the notification is received, it won’t be
-@@ -367,7 +387,7 @@ class HandlerStarter final : public NotifyServer::DefaultInterface {
+@@ -387,7 +387,7 @@ class HandlerStarter final : public NotifyServer::DefaultInterface {
      std::set<int> spawn_preserve_fds = preserve_file_handles;
      spawn_preserve_fds.insert(server_write_fd.get());
  
@@ -38,7 +11,7 @@ index 674edef1..0f084553 100644
      // the crash exception port in the handler will have been inherited from
      // this parent process, which was probably using the exception server now
      // being restarted. The handler can’t monitor itself for its own crashes via
-@@ -377,7 +397,7 @@ class HandlerStarter final : public NotifyServer::DefaultInterface {
+@@ -397,7 +397,7 @@ class HandlerStarter final : public NotifyServer::DefaultInterface {
              nullptr,
              spawn_preserve_fds,
              true,
@@ -47,16 +20,6 @@ index 674edef1..0f084553 100644
        return false;
      }
  
-@@ -504,8 +524,7 @@ bool CrashpadClient::StartHandler(
-     return false;
-   }
- 
--  SetHandlerMachPort(std::move(exception_port));
--  return true;
-+  return SetHandlerMachPort(std::move(exception_port));
- }
- 
- bool CrashpadClient::SetHandlerMachService(const std::string& service_name) {
 diff --git a/handler/handler_main.cc b/handler/handler_main.cc
 index 7a060799..49c7ff75 100644
 --- a/handler/handler_main.cc
@@ -132,7 +95,7 @@ index 7a060799..49c7ff75 100644
    } else if (!options.mach_service.empty()) {
      receive_right = BootstrapCheckIn(options.mach_service);
 diff --git a/util/mach/child_port_handshake.cc b/util/mach/child_port_handshake.cc
-index 5ddfb815..3d24d838 100644
+index f2fa06a3..3d24d838 100644
 --- a/util/mach/child_port_handshake.cc
 +++ b/util/mach/child_port_handshake.cc
 @@ -15,6 +15,7 @@
@@ -169,18 +132,7 @@ index 5ddfb815..3d24d838 100644
        getpid(),
        thread_id,
        RandomString().c_str());
-@@ -115,7 +119,9 @@ mach_port_t ChildPortHandshakeServer::RunServer(
-   // right for it.
-   base::apple::ScopedMachReceiveRight server_port(
-       BootstrapCheckIn(service_name));
--  CHECK(server_port.is_valid());
-+  if (!server_port.is_valid()) {
-+    return MACH_PORT_NULL;
-+  }
- 
-   // Share the service name with the client via the pipe.
-   uint32_t service_name_length = service_name.size();
-@@ -372,9 +378,23 @@ base::ScopedFD ChildPortHandshake::ServerWriteFD() {
+@@ -374,9 +378,23 @@ base::ScopedFD ChildPortHandshake::ServerWriteFD() {
    return std::move(server_write_fd_);
  }
  
@@ -206,7 +158,7 @@ index 5ddfb815..3d24d838 100644
  }
  
  bool ChildPortHandshake::RunClient(mach_port_t port,
-@@ -385,9 +405,13 @@ bool ChildPortHandshake::RunClient(mach_port_t port,
+@@ -387,9 +405,13 @@ bool ChildPortHandshake::RunClient(mach_port_t port,
  
  // static
  mach_port_t ChildPortHandshake::RunServerForFD(base::ScopedFD server_write_fd,

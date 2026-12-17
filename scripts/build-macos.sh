@@ -4,7 +4,7 @@ set -euo pipefail
 : "${CRASHPAD_SRC:?CRASHPAD_SRC is required}"
 : "${SDK_MINIMUM_SYSTEM_VERSION:?SDK_MINIMUM_SYSTEM_VERSION is required}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-patches=(crashpad-report-database crashpad-macos-11-iokit-default-port crashpad-macos-page-bounded-cstring)
+patches=(crashpad-report-database crashpad-macos-11-iokit-default-port crashpad-macos-page-bounded-cstring crashpad-macos-handler)
 if [[ "${SDK_VARIANT:-standard}" == macos-sandbox ]]; then
   patches+=(crashpad-macos-sandbox)
 fi

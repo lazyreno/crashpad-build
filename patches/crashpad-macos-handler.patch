@@ -1,0 +1,64 @@
+diff --git a/client/crashpad_client_mac.cc b/client/crashpad_client_mac.cc
+--- a/client/crashpad_client_mac.cc
++++ b/client/crashpad_client_mac.cc
+@@ -284,6 +284,26 @@
+                           const std::set<FileHandle>& preserve_file_handles) {
+     DCHECK(!restart || handler_restarter);
+
++    if (restart) {
++      // The returned receive right still carries the previous server's
++      // no-senders request. Cancel it before the next server registers one.
++      mach_port_t previous = MACH_PORT_NULL;
++      kern_return_t kr = mach_port_request_notification(mach_task_self(),
++                                                       receive_right.get(),
++                                                       MACH_NOTIFY_NO_SENDERS,
++                                                       0,
++                                                       MACH_PORT_NULL,
++                                                       MACH_MSG_TYPE_MOVE_SEND_ONCE,
++                                                       &previous);
++      if (kr != KERN_SUCCESS) {
++        MACH_LOG(ERROR, kr) << "cancel stale no-senders notification";
++        return false;
++      }
++      if (MACH_PORT_VALID(previous)) {
++        mach_port_deallocate(mach_task_self(), previous);
++      }
++    }
++
+     if (handler_restarter) {
+       // The port-destroyed notification must be requested each time. It uses
+       // a send-once right, so once the notification is received, it won’t be
+@@ -504,8 +524,7 @@
+     return false;
+   }
+
+-  SetHandlerMachPort(std::move(exception_port));
+-  return true;
++  return SetHandlerMachPort(std::move(exception_port));
+ }
+
+ bool CrashpadClient::SetHandlerMachService(const std::string& service_name) {
+@@ -515,8 +534,7 @@
+     return false;
+   }
+
+-  SetHandlerMachPort(std::move(exception_port));
+-  return true;
++  return SetHandlerMachPort(std::move(exception_port));
+ }
+
+ bool CrashpadClient::SetHandlerMachPort(
+diff --git a/util/mach/child_port_handshake.cc b/util/mach/child_port_handshake.cc
+--- a/util/mach/child_port_handshake.cc
++++ b/util/mach/child_port_handshake.cc
+@@ -115,7 +115,9 @@
+   // right for it.
+   base::apple::ScopedMachReceiveRight server_port(
+       BootstrapCheckIn(service_name));
+-  CHECK(server_port.is_valid());
++  if (!server_port.is_valid()) {
++    return MACH_PORT_NULL;
++  }
+
+   // Share the service name with the client via the pipe.
+   uint32_t service_name_length = service_name.size();

@@ -161,6 +161,7 @@ jobs:
           python3 scripts/validate-sdk-layout.py "$RUNNER_TEMP/sdk" --variant '${{ matrix.variant }}' --os '${{ matrix.os }}' --arch '${{ matrix.arch }}' --configuration '${{ matrix.configuration }}' --minimum-system-version '${{ matrix.minimumSystemVersion }}'
           python3 scripts/validate-client-database-symbol.py "$RUNNER_TEMP/sdk"
           if [[ '${{ matrix.os }}' == 'macos' ]]; then
+            python3 scripts/test_macos_handler.py "$RUNNER_TEMP/sdk"
             python3 scripts/validate-macos-sdk-minos.py --sdk-root "$RUNNER_TEMP/sdk" --minimum-system-version '${{ matrix.minimumSystemVersion }}'
           else
             python3 scripts/validate-windows-sdk-subsystem.py --sdk-root "$RUNNER_TEMP/sdk" --minimum-system-version '${{ matrix.minimumSystemVersion }}'
