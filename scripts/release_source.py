@@ -17,7 +17,8 @@ def config():
 
 def expected():
     platforms = json.loads((ROOT / "config/platform-matrix.json").read_text())["platforms"]
-    return {f"crashpad-sdk-{p['os']}-{p['arch']}-{p['configuration']}" for p in platforms}
+    from sdk_variant import archive_name
+    return {archive_name(p) for p in platforms}
 
 
 def api(path, key=None):

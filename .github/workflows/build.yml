@@ -10,6 +10,7 @@ on:
       - '.github/workflows/build.yml'
       - 'config/**'
       - 'scripts/**'
+      - 'patches/**'
   pull_request:
     branches: [main]
     # Documentation-only changes do not consume four-platform build minutes.
@@ -17,6 +18,7 @@ on:
       - '.github/workflows/build.yml'
       - 'config/**'
       - 'scripts/**'
+      - 'patches/**'
 concurrency:
   # Serialize main and release tags by commit without blocking on unrelated PRs.
   group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) && github.sha || github.ref }}
@@ -60,6 +62,8 @@ jobs:
       matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    env:
+      DEPOT_TOOLS_UPDATE: "0"
     steps:
       - uses: actions/checkout@v4
       - name: Provision depot_tools
@@ -72,8 +76,14 @@ jobs:
           echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/depot_tools/.cipd_bin" >> "$GITHUB_PATH"
           export PATH="$RUNNER_TEMP/depot_tools:$PATH"
-          cd "$RUNNER_TEMP/depot_tools" && ./update_depot_tools && ./cipd_bin_setup.sh && ./ensure_bootstrap
-          if [[ "$RUNNER_OS" == "Windows" ]]; then gclient.bat --version; else gclient --version; fi
+          cd "$RUNNER_TEMP/depot_tools"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            ./bootstrap/win_tools.bat
+            gclient.bat --version
+          else
+            ./ensure_bootstrap
+            gclient --version
+          fi
       - name: Fetch pinned Crashpad
         shell: bash
         run: |
@@ -89,7 +99,7 @@ jobs:
           done
           cd "${{ runner.temp }}"
           gclient config --name=crashpad "${crashpad_repository}.git"
-          gclient sync --no-history --revision "src@${crashpad_revision}"
+          gclient sync --no-history --revision "crashpad@${crashpad_revision}"
 
       - name: Verify native ARM64 MSVC toolchain
         if: matrix.os == 'windows' && matrix.arch == 'arm64'
@@ -109,6 +119,7 @@ jobs:
       - name: Build macOS SDK
         if: matrix.os == 'macos'
         env:
+          SDK_VARIANT: ${{ matrix.variant }}
           SDK_ARCH: ${{ matrix.arch }}
           SDK_CONFIGURATION: ${{ matrix.configuration }}
           SDK_MINIMUM_SYSTEM_VERSION: ${{ matrix.minimumSystemVersion }}
@@ -123,6 +134,7 @@ jobs:
         if: matrix.os == 'windows'
         shell: pwsh
         env:
+          SDK_VARIANT: ${{ matrix.variant }}
           SDK_ARCH: ${{ matrix.arch }}
           SDK_CONFIGURATION: ${{ matrix.configuration }}
           CRASHPAD_SRC: ${{ runner.temp }}/crashpad
@@ -138,21 +150,43 @@ jobs:
           SDK_STAGE: '${{ runner.temp }}/sdk'
           CRASHPAD_SRC: '${{ runner.temp }}/crashpad'
           SDK_OS: '${{ matrix.os }}'
+          SDK_VARIANT: ${{ matrix.variant }}
           SDK_ARCH: '${{ matrix.arch }}'
           SDK_CONFIGURATION: '${{ matrix.configuration }}'
           SDK_MINIMUM_SYSTEM_VERSION: '${{ matrix.minimumSystemVersion }}'
         run: |
           scripts/stage-sdk.sh
-          python3 scripts/validate-sdk-layout.py "$RUNNER_TEMP/sdk" --os '${{ matrix.os }}' --arch '${{ matrix.arch }}' --configuration '${{ matrix.configuration }}' --minimum-system-version '${{ matrix.minimumSystemVersion }}'
+          python3 scripts/validate-sdk-layout.py "$RUNNER_TEMP/sdk" --variant '${{ matrix.variant }}' --os '${{ matrix.os }}' --arch '${{ matrix.arch }}' --configuration '${{ matrix.configuration }}' --minimum-system-version '${{ matrix.minimumSystemVersion }}'
           python3 scripts/validate-client-database-symbol.py "$RUNNER_TEMP/sdk"
           if [[ '${{ matrix.os }}' == 'macos' ]]; then
             python3 scripts/validate-macos-sdk-minos.py --sdk-root "$RUNNER_TEMP/sdk" --minimum-system-version '${{ matrix.minimumSystemVersion }}'
           else
             python3 scripts/validate-windows-sdk-subsystem.py --sdk-root "$RUNNER_TEMP/sdk" --minimum-system-version '${{ matrix.minimumSystemVersion }}'
           fi
+      - name: Encrypt verified handler symbols
+        id: symbols
+        if: matrix.variant == 'macos-sandbox' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        shell: bash
+        run: |
+          set -euo pipefail
+          uuid=$(bash scripts/check-handler-symbols.sh "$RUNNER_TEMP/sdk/bin/crashpad_handler" "$RUNNER_TEMP/crashpad_handler.dSYM" '${{ matrix.arch }}')
+          version=$(python3 -c 'import json; print(json.load(open("config/sdk-version.json"))["sdkVersion"])')
+          name="symbols-$version-${{ matrix.arch }}-$uuid"
+          tar -C "$RUNNER_TEMP" -czf - crashpad_handler.dSYM |
+            "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-gcm -outform DER \
+              -recip config/symbols.pem -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 \
+              -out "$RUNNER_TEMP/$name.tar.gz.cms"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.symbols.outcome == 'success'
+        with:
+          name: ${{ steps.symbols.outputs.name }}
+          path: ${{ runner.temp }}/${{ steps.symbols.outputs.name }}.tar.gz.cms
+          if-no-files-found: error
+          retention-days: 90
       - uses: actions/upload-artifact@v4
         with:
-          name: crashpad-sdk-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.configuration }}
+          name: ${{ matrix.archiveName }}
           path: ${{ runner.temp }}/sdk
           if-no-files-found: error
           retention-days: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && 30 || 0 }}

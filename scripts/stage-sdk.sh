@@ -8,6 +8,7 @@ set -euo pipefail
 : "${SDK_CONFIGURATION:?SDK_CONFIGURATION is required}"
 : "${SDK_MINIMUM_SYSTEM_VERSION:?SDK_MINIMUM_SYSTEM_VERSION is required}"
 
+SDK_VARIANT="${SDK_VARIANT:-standard}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ ! -e "$SDK_STAGE" ]] || { echo "staging output must not exist: $SDK_STAGE" >&2; exit 1; }
 read_config_value() {
@@ -20,11 +21,11 @@ PY
 
 SDK_VERSION="$(read_config_value config/sdk-version.json sdkVersion)"
 CRASHPAD_REVISION="$(read_config_value config/source-lock.json crashpadRevision)"
-EXPECTED_MINIMUM_SYSTEM_VERSION="$(python3 - "$ROOT/config/platform-matrix.json" "$SDK_OS" "$SDK_ARCH" "$SDK_CONFIGURATION" <<'PY'
+EXPECTED_MINIMUM_SYSTEM_VERSION="$(python3 - "$ROOT/config/platform-matrix.json" "$SDK_OS" "$SDK_ARCH" "$SDK_CONFIGURATION" "$SDK_VARIANT" <<'PY'
 import json
 import sys
 for target in json.load(open(sys.argv[1], encoding="utf-8"))["platforms"]:
-    if target["os"] == sys.argv[2] and target["arch"] == sys.argv[3] and target["configuration"] == sys.argv[4]:
+    if target["os"] == sys.argv[2] and target["arch"] == sys.argv[3] and target["configuration"] == sys.argv[4] and target["variant"] == sys.argv[5]:
         print(target["minimumSystemVersion"])
         break
 else:
@@ -71,7 +72,7 @@ fi
   exit 1
 }
 library_list="$build_dir/sdk-libraries.txt"
-if [[ -f "$library_list" ]]; then
+if [[ "$SDK_VARIANT" == macos-sandbox || -f "$library_list" ]]; then
   [[ -s "$library_list" ]] || { echo "Missing SDK library list: $library_list" >&2; exit 1; }
 fi
 while IFS= read -r -d '' library; do
@@ -98,8 +99,23 @@ handler="$build_dir/$handler_name"
 cp "$handler" "$SDK_STAGE/bin/$handler_name"
 
 cat > "$SDK_STAGE/manifest.json" <<JSON
-{"schemaVersion":3,"sdkVersion":"$SDK_VERSION","os":"$SDK_OS","arch":"$SDK_ARCH","configuration":"$SDK_CONFIGURATION","minimumSystemVersion":"$SDK_MINIMUM_SYSTEM_VERSION","crashpadRevision":"$CRASHPAD_REVISION","licenseMode":"bsd-compatible"}
+{"schemaVersion":3,"variant":"$SDK_VARIANT","sdkVersion":"$SDK_VERSION","os":"$SDK_OS","arch":"$SDK_ARCH","configuration":"$SDK_CONFIGURATION","minimumSystemVersion":"$SDK_MINIMUM_SYSTEM_VERSION","crashpadRevision":"$CRASHPAD_REVISION","licenseMode":"bsd-compatible"}
 JSON
+if [[ "$SDK_VARIANT" == macos-sandbox ]]; then
+  python3 - "$ROOT/scripts" "$SDK_STAGE" <<'PYTHON'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from sdk_variant import sandbox_hashes
+root = Path(sys.argv[2])
+manifest = root / "manifest.json"
+data = json.loads(manifest.read_text())
+data["files"] = sandbox_hashes(
+    (p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()),
+    lambda name: (root / name).read_bytes())
+manifest.write_text(json.dumps(data, indent=2) + "\n")
+PYTHON
+fi
 cat > "$SDK_STAGE/cmake/CrashpadConfig.cmake" <<'CMAKE'
 get_filename_component(PACKAGE_PREFIX_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 include("${CMAKE_CURRENT_LIST_DIR}/CrashpadTargets.cmake")

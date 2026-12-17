@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from sdk_variant import archive_name, sandbox_hashes
 import json
 import sys
 import zipfile
@@ -20,10 +21,7 @@ def main():
     source = json.loads((ROOT / "config/source-lock.json").read_text(encoding="utf-8"))
     errors = []
     for target in matrix:
-        name = (
-            f"crashpad-sdk-{target['os']}-{target['arch']}-"
-            f"{target['configuration']}.zip"
-        )
+        name = archive_name(target) + ".zip"
         archive = args.assets / name
         try:
             with zipfile.ZipFile(archive) as package:
@@ -63,6 +61,7 @@ def main():
                     manifest = json.loads(package.read(manifest_path))
                     expected_manifest = {
                         "schemaVersion": 3,
+                        "variant": target["variant"],
                         "sdkVersion": sdk["sdkVersion"],
                         "os": target["os"],
                         "arch": target["arch"],
@@ -71,6 +70,10 @@ def main():
                         "crashpadRevision": source["crashpadRevision"],
                         "licenseMode": sdk["licenseMode"],
                     }
+                    if target["variant"] == "macos-sandbox":
+                        expected_manifest["files"] = sandbox_hashes(
+                            (member[len(root)+1:] for member in members),
+                            lambda path: package.read(f"{root}/{path}"))
                     for key, value in expected_manifest.items():
                         if manifest.get(key) != value:
                             errors.append(f"{name}: manifest {key} mismatch")
@@ -80,7 +83,7 @@ def main():
                     handler = members[handler_path]
                     if not ((handler.external_attr >> 16) & 0o111):
                         errors.append(f"{name}: crashpad_handler is not executable")
-        except (OSError, zipfile.BadZipFile, KeyError, json.JSONDecodeError) as error:
+        except (OSError, zipfile.BadZipFile, KeyError, ValueError) as error:
             errors.append(f"{name}: unreadable release archive: {error}")
     if errors:
         print("\n".join(errors), file=sys.stderr)

@@ -1,0 +1,375 @@
+diff --git a/client/crash_report_database.cc b/client/crash_report_database.cc
+index 141c8459..81895efb 100644
+--- a/client/crash_report_database.cc
++++ b/client/crash_report_database.cc
+@@ -176,6 +176,17 @@ CrashReportDatabase::OperationStatus CrashReportDatabase::RecordUploadComplete(
+   return RecordUploadAttempt(report, true, id);
+ }
+ 
++base::FilePath CrashReportDatabase::ReportAttachmentPath(
++    const UUID& uuid, const std::string& name) {
++  if (name.empty() || name == "." || name == ".." || !AttachmentNameIsOK(name) ||
++      !IsDirectory(AttachmentsRootPath(), false) ||
++      !IsDirectory(AttachmentsPath(uuid), false)) {
++    return base::FilePath();
++  }
++  const auto path = AttachmentsPath(uuid).Append(name);
++  return IsRegularFile(path) ? path : base::FilePath();
++}
++
+ base::FilePath CrashReportDatabase::AttachmentsPath(const UUID& uuid) {
+ #if BUILDFLAG(IS_WIN)
+   const std::wstring uuid_string = uuid.ToWString();
+diff --git a/client/crash_report_database.h b/client/crash_report_database.h
+index c24b4a62..cb07a153 100644
+--- a/client/crash_report_database.h
++++ b/client/crash_report_database.h
+@@ -399,6 +399,13 @@ class CrashReportDatabase {
+       const UUID& uuid,
+       Metrics::CrashSkippedReason reason) = 0;
+ 
++  //! Includes files temporarily omitted by GetPendingReports() due to locks
++  //! or unreadable metadata. Used to confirm that an old report is absent.
++  OperationStatus PendingReportFileIDs(std::vector<UUID>* ids);
++
++  //! Returns the path of a regular attachment without taking an upload lock.
++  base::FilePath ReportAttachmentPath(const UUID& uuid, const std::string& name);
++
+   //! \brief Deletes a crash report file and its associated metadata.
+   //!
+   //! \param[in] uuid The UUID of the report to delete.
+diff --git a/client/crash_report_database_mac.mm b/client/crash_report_database_mac.mm
+index 6041434c..6603d751 100644
+--- a/client/crash_report_database_mac.mm
++++ b/client/crash_report_database_mac.mm
+@@ -440,6 +440,28 @@ OperationStatus ReportsInDirectory(const base::FilePath& path,
+   return kNoError;
+ }
+ 
++CrashReportDatabase::OperationStatus CrashReportDatabase::PendingReportFileIDs(
++    std::vector<UUID>* ids) {
++  const auto pending = DatabasePath().Append(kUploadPendingDirectory);
++  DirectoryReader reader;
++  if (!IsDirectory(pending, false) || !reader.Open(pending)) {
++    return kFileSystemError;
++  }
++  base::FilePath entry;
++  DirectoryReader::Result result;
++  while ((result = reader.NextFile(&entry)) == DirectoryReader::Result::kSuccess) {
++    if (entry.FinalExtension() != std::string(".") + kCrashReportFileExtension) {
++      continue;
++    }
++    UUID id;
++    if (!id.InitializeFromString(entry.RemoveFinalExtension().value())) {
++      return kDatabaseError;
++    }
++    ids->push_back(id);
++  }
++  return result == DirectoryReader::Result::kNoMoreFiles ? kNoError : kFileSystemError;
++}
++
+ CrashReportDatabase::OperationStatus
+ CrashReportDatabaseMac::GetPendingReports(
+     std::vector<CrashReportDatabase::Report>* reports) {
+diff --git a/client/crash_report_database_test.cc b/client/crash_report_database_test.cc
+index 6d8acaf0..24533ac3 100644
+--- a/client/crash_report_database_test.cc
++++ b/client/crash_report_database_test.cc
+@@ -753,6 +753,24 @@ TEST_F(CrashReportDatabaseTest, RequestUpload) {
+             CrashReportDatabase::kCannotRequestUpload);
+ }
+ 
++TEST_F(CrashReportDatabaseTest, ReadAttachmentDoesNotStartUpload) {
++  std::unique_ptr<CrashReportDatabase::NewReport> report;
++  ASSERT_EQ(db()->PrepareNewCrashReport(&report), CrashReportDatabase::kNoError);
++  auto* attachment = report->AddAttachment("context.json");
++  ASSERT_NE(attachment, nullptr);
++  ASSERT_TRUE(attachment->Write("{}", 2));
++  UUID uuid;
++  ASSERT_EQ(db()->FinishedWritingCrashReport(std::move(report), &uuid),
++            CrashReportDatabase::kNoError);
++  EXPECT_TRUE(db()->ReportAttachmentPath(uuid, "../context.json").empty());
++  EXPECT_FALSE(db()->ReportAttachmentPath(uuid, "context.json").empty());
++  CrashReportDatabase::Report saved;
++  ASSERT_EQ(db()->LookUpCrashReport(uuid, &saved), CrashReportDatabase::kNoError);
++  EXPECT_EQ(saved.upload_attempts, 0);
++  ASSERT_EQ(db()->DeleteReport(uuid), CrashReportDatabase::kNoError);
++  EXPECT_TRUE(db()->ReportAttachmentPath(uuid, "context.json").empty());
++}
++
+ TEST_F(CrashReportDatabaseTest, Attachments) {
+   std::unique_ptr<CrashReportDatabase::NewReport> new_report;
+   ASSERT_EQ(db()->PrepareNewCrashReport(&new_report),
+diff --git a/client/crashpad_client_mac.cc b/client/crashpad_client_mac.cc
+index 674edef1..0f084553 100644
+--- a/client/crashpad_client_mac.cc
++++ b/client/crashpad_client_mac.cc
+@@ -284,6 +284,26 @@ class HandlerStarter final : public NotifyServer::DefaultInterface {
+                           const std::set<FileHandle>& preserve_file_handles) {
+     DCHECK(!restart || handler_restarter);
+ 
++    if (restart) {
++      // The returned receive right still carries the previous server's
++      // no-senders request. Cancel it before the next server registers one.
++      mach_port_t previous = MACH_PORT_NULL;
++      kern_return_t kr = mach_port_request_notification(mach_task_self(),
++                                                       receive_right.get(),
++                                                       MACH_NOTIFY_NO_SENDERS,
++                                                       0,
++                                                       MACH_PORT_NULL,
++                                                       MACH_MSG_TYPE_MOVE_SEND_ONCE,
++                                                       &previous);
++      if (kr != KERN_SUCCESS) {
++        MACH_LOG(ERROR, kr) << "cancel stale no-senders notification";
++        return false;
++      }
++      if (MACH_PORT_VALID(previous)) {
++        mach_port_deallocate(mach_task_self(), previous);
++      }
++    }
++
+     if (handler_restarter) {
+       // The port-destroyed notification must be requested each time. It uses
+       // a send-once right, so once the notification is received, it won’t be
+@@ -367,7 +387,7 @@ class HandlerStarter final : public NotifyServer::DefaultInterface {
+     std::set<int> spawn_preserve_fds = preserve_file_handles;
+     spawn_preserve_fds.insert(server_write_fd.get());
+ 
+-    // When restarting, reset the system default crash handler first. Otherwise,
++    // Clear inherited crash ports in the child before exec. Otherwise,
+     // the crash exception port in the handler will have been inherited from
+     // this parent process, which was probably using the exception server now
+     // being restarted. The handler can’t monitor itself for its own crashes via
+@@ -377,7 +397,7 @@ class HandlerStarter final : public NotifyServer::DefaultInterface {
+             nullptr,
+             spawn_preserve_fds,
+             true,
+-            restart ? CrashpadClient::UseSystemDefaultHandler : nullptr)) {
++            restart ? +[] { SetCrashExceptionPorts(MACH_PORT_NULL); } : nullptr)) {
+       return false;
+     }
+ 
+@@ -504,8 +524,7 @@ bool CrashpadClient::StartHandler(
+     return false;
+   }
+ 
+-  SetHandlerMachPort(std::move(exception_port));
+-  return true;
++  return SetHandlerMachPort(std::move(exception_port));
+ }
+ 
+ bool CrashpadClient::SetHandlerMachService(const std::string& service_name) {
+diff --git a/handler/handler_main.cc b/handler/handler_main.cc
+index 7a060799..49c7ff75 100644
+--- a/handler/handler_main.cc
++++ b/handler/handler_main.cc
+@@ -117,6 +117,7 @@ void Usage(const base::FilePath& me) {
+   // clang-format on
+ #if BUILDFLAG(IS_APPLE)
+       // clang-format off
++"      --handshake-app-group=GROUP  scoped bootstrap service prefix\n"
+ "      --handshake-fd=FD       establish communication with the client over FD\n"
+   // clang-format on
+ #endif  // BUILDFLAG(IS_APPLE)
+@@ -228,6 +229,7 @@ struct Options {
+ #if BUILDFLAG(IS_APPLE)
+   std::string mach_service;
+   int handshake_fd;
++  std::string handshake_app_group;
+   bool reset_own_crash_exception_port_to_system_default;
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+   VMAddress exception_information_address;
+@@ -585,6 +587,7 @@ int HandlerMain(int argc,
+ #endif  // defined(ATTACHMENTS_SUPPORTED)
+     kOptionDatabase,
+ #if BUILDFLAG(IS_APPLE)
++    kOptionHandshakeAppGroup,
+     kOptionHandshakeFD,
+ #endif  // BUILDFLAG(IS_APPLE)
+ #if BUILDFLAG(IS_WIN)
+@@ -641,6 +644,7 @@ int HandlerMain(int argc,
+ #endif  // ATTACHMENTS_SUPPORTED
+     {"database", required_argument, nullptr, kOptionDatabase},
+ #if BUILDFLAG(IS_APPLE)
++    {"handshake-app-group", required_argument, nullptr, kOptionHandshakeAppGroup},
+     {"handshake-fd", required_argument, nullptr, kOptionHandshakeFD},
+ #endif  // BUILDFLAG(IS_APPLE)
+ #if BUILDFLAG(IS_WIN)
+@@ -760,7 +764,18 @@ int HandlerMain(int argc,
+         break;
+       }
+ #if BUILDFLAG(IS_APPLE)
++      case kOptionHandshakeAppGroup:
++        if (!options.handshake_app_group.empty() ||
++            !ChildPortHandshake::ValidAppGroup(optarg)) {
++          ToolSupport::UsageHint(me, "invalid or repeated --handshake-app-group");
++          return ExitFailure();
++        }
++        options.handshake_app_group = optarg;
++        break;
+       case kOptionHandshakeFD: {
++        if (options.handshake_fd >= 0) {
++          return ExitFailure();
++        }
+         if (!StringToNumber(optarg, &options.handshake_fd) ||
+             options.handshake_fd < 0) {
+           ToolSupport::UsageHint(me,
+@@ -918,8 +933,8 @@ int HandlerMain(int argc,
+   argv += optind;
+ 
+ #if BUILDFLAG(IS_APPLE)
+-  if (options.handshake_fd < 0 && options.mach_service.empty()) {
+-    ToolSupport::UsageHint(me, "--handshake-fd or --mach-service is required");
++  if (options.handshake_fd < 0 || options.handshake_app_group.empty()) {
++    ToolSupport::UsageHint(me, "--handshake-fd and --handshake-app-group are required");
+     return ExitFailure();
+   }
+   if (options.handshake_fd >= 0 && !options.mach_service.empty()) {
+@@ -1117,6 +1132,7 @@ int HandlerMain(int argc,
+     receive_right.reset(
+         ChildPortHandshake::RunServerForFD(
+             base::ScopedFD(options.handshake_fd),
++            options.handshake_app_group,
+             ChildPortHandshake::PortRightType::kReceiveRight));
+   } else if (!options.mach_service.empty()) {
+     receive_right = BootstrapCheckIn(options.mach_service);
+diff --git a/util/mach/child_port_handshake.cc b/util/mach/child_port_handshake.cc
+index 5ddfb815..3d24d838 100644
+--- a/util/mach/child_port_handshake.cc
++++ b/util/mach/child_port_handshake.cc
+@@ -15,6 +15,7 @@
+ #include "util/mach/child_port_handshake.h"
+ 
+ #include <errno.h>
++#include <servers/bootstrap.h>
+ #include <pthread.h>
+ #include <stdint.h>
+ #include <sys/event.h>
+@@ -58,6 +59,7 @@ class ChildPortHandshakeServer final : public ChildPortServer::Interface {
+   ~ChildPortHandshakeServer();
+ 
+   mach_port_t RunServer(base::ScopedFD server_write_fd,
++                        const std::string& app_group,
+                         ChildPortHandshake::PortRightType port_right_type);
+ 
+  private:
+@@ -87,6 +89,7 @@ ChildPortHandshakeServer::~ChildPortHandshakeServer() {
+ 
+ mach_port_t ChildPortHandshakeServer::RunServer(
+     base::ScopedFD server_write_fd,
++    const std::string& app_group,
+     ChildPortHandshake::PortRightType port_right_type) {
+   DCHECK_EQ(port_, kMachPortNull);
+   DCHECK(!checked_in_);
+@@ -106,7 +109,8 @@ mach_port_t ChildPortHandshakeServer::RunServer(
+   errno = pthread_threadid_np(pthread_self(), &thread_id);
+   PCHECK(errno == 0) << "pthread_threadid_np";
+   std::string service_name = base::StringPrintf(
+-      "org.chromium.crashpad.child_port_handshake.%d.%llu.%s",
++      "%s.handshake.%d.%llu.%s",
++      app_group.c_str(),
+       getpid(),
+       thread_id,
+       RandomString().c_str());
+@@ -115,7 +119,9 @@ mach_port_t ChildPortHandshakeServer::RunServer(
+   // right for it.
+   base::apple::ScopedMachReceiveRight server_port(
+       BootstrapCheckIn(service_name));
+-  CHECK(server_port.is_valid());
++  if (!server_port.is_valid()) {
++    return MACH_PORT_NULL;
++  }
+ 
+   // Share the service name with the client via the pipe.
+   uint32_t service_name_length = service_name.size();
+@@ -372,9 +378,23 @@ base::ScopedFD ChildPortHandshake::ServerWriteFD() {
+   return std::move(server_write_fd_);
+ }
+ 
+-mach_port_t ChildPortHandshake::RunServer(PortRightType port_right_type) {
++bool ChildPortHandshake::ValidAppGroup(const std::string& group) {
++  // Reserve the longest decimal pid/tid, the 16-byte nonce and the NUL.
++  constexpr size_t suffix =
++      sizeof(".handshake.2147483647.18446744073709551615.AAAAAAAAAAAAAAAA");
++  return !group.empty() && group.size() + suffix <= BOOTSTRAP_MAX_NAME_LEN &&
++         group.front() != '.' && group.back() != '.' &&
++         group.find('.') != std::string::npos &&
++         group.find("..") == std::string::npos &&
++         group.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
++                                 "abcdefghijklmnopqrstuvwxyz0123456789.-") ==
++             std::string::npos;
++}
++
++mach_port_t ChildPortHandshake::RunServer(const std::string& app_group,
++                                          PortRightType port_right_type) {
+   client_read_fd_.reset();
+-  return RunServerForFD(std::move(server_write_fd_), port_right_type);
++  return RunServerForFD(std::move(server_write_fd_), app_group, port_right_type);
+ }
+ 
+ bool ChildPortHandshake::RunClient(mach_port_t port,
+@@ -385,9 +405,13 @@ bool ChildPortHandshake::RunClient(mach_port_t port,
+ 
+ // static
+ mach_port_t ChildPortHandshake::RunServerForFD(base::ScopedFD server_write_fd,
++                                               const std::string& app_group,
+                                                PortRightType port_right_type) {
++  if (!ValidAppGroup(app_group)) {
++    return MACH_PORT_NULL;
++  }
+   ChildPortHandshakeServer server;
+-  return server.RunServer(std::move(server_write_fd), port_right_type);
++  return server.RunServer(std::move(server_write_fd), app_group, port_right_type);
+ }
+ 
+ // static
+diff --git a/util/mach/child_port_handshake.h b/util/mach/child_port_handshake.h
+index 5b265b1a..5de07f54 100644
+--- a/util/mach/child_port_handshake.h
++++ b/util/mach/child_port_handshake.h
+@@ -183,7 +183,10 @@ class ChildPortHandshake {
+   //! ClientReadFD() has already been called in the server process, the caller
+   //! must ensure that the file descriptor returned by ClientReadFD() is closed
+   //! prior to calling this method.
+-  mach_port_t RunServer(PortRightType port_right_type);
++  mach_port_t RunServer(const std::string& app_group,
++                        PortRightType port_right_type);
++
++  static bool ValidAppGroup(const std::string& app_group);
+ 
+   //! \brief Runs the client.
+   //!
+@@ -237,6 +240,7 @@ class ChildPortHandshake {
+   //!     side of the shared pipe has closed. On failure, a message indicating
+   //!     the nature of the failure will be logged.
+   static mach_port_t RunServerForFD(base::ScopedFD server_write_fd,
++                                    const std::string& app_group,
+                                     PortRightType port_right_type);
+ 
+   //! \brief Runs the client.
+diff --git a/util/mach/child_port_handshake_test.cc b/util/mach/child_port_handshake_test.cc
+index e8fe91b7..6c018f95 100644
+--- a/util/mach/child_port_handshake_test.cc
++++ b/util/mach/child_port_handshake_test.cc
+@@ -103,10 +103,10 @@ class ChildPortHandshakeTest : public Multiprocess {
+     base::apple::ScopedMachSendRight send_right;
+     if (test_type_ == TestType::kClientChecksIn_ReceiveRight) {
+       receive_right.reset(child_port_handshake_.RunServer(
+-          ChildPortHandshake::PortRightType::kReceiveRight));
++          "test.crashpad", ChildPortHandshake::PortRightType::kReceiveRight));
+     } else {
+       send_right.reset(child_port_handshake_.RunServer(
+-          ChildPortHandshake::PortRightType::kSendRight));
++          "test.crashpad", ChildPortHandshake::PortRightType::kSendRight));
+     }
+ 
+     switch (test_type_) {
+@@ -373,7 +373,7 @@ TEST(ChildPortHandshake, NoClient) {
+   // the server is guaranteed to see that its pipe partner is gone.
+   ChildPortHandshake child_port_handshake;
+   base::apple::ScopedMachSendRight child_port(child_port_handshake.RunServer(
+-      ChildPortHandshake::PortRightType::kSendRight));
++      "test.crashpad", ChildPortHandshake::PortRightType::kSendRight));
+   EXPECT_FALSE(child_port.is_valid());
+ }
+ 

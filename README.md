@@ -9,9 +9,10 @@
 | 平台 | 架构 | 构建类型 | 最低系统目标 |
 |---|---|---|---|
 | macOS | arm64、x64 | Release | macOS 11.0 |
+| macOS 沙盒版 | arm64、x64 | Release | macOS 11.0 |
 | Windows | arm64、x64 | Release、Debug | Windows 10 |
 
-`x64` 表示 x86_64。SDK 共提供 6 种平台、架构和构建类型组合。Windows Release 使用 `/MD`，Debug 使用 `/MDd`，应与应用的运行库配置匹配。
+`x64` 表示 x86_64。SDK 共提供 8 种组合。macOS 沙盒版使用 `macos-sandbox` 归档名，客户端库和 handler 须来自同一包。Windows Release 使用 `/MD`，Debug 使用 `/MDd`，应与应用的运行库配置匹配。
 
 ## 获取 SDK
 
